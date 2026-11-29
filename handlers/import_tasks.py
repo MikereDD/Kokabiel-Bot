@@ -476,6 +476,9 @@ async def dispatch_callback(
     action = parts[1]
 
     preparation = (
+        action == "review_recalculate"
+        and pending.state == "reviewing"
+    ) or (
         action == "prepare_verified"
         and pending.state == "ready"
     ) or (
@@ -508,6 +511,10 @@ async def dispatch_callback(
         or (
             action == "apply_verified"
             and pending.state == "verified_ready"
+        )
+        or (
+            action == "apply_reviewed"
+            and pending.state == "review_result"
         )
         or (
             action == "undo_apply"

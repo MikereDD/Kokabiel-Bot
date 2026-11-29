@@ -301,23 +301,39 @@ async def reload_config(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    timeout = aiohttp.ClientTimeout(total=15, connect=5)
-    new_session = aiohttp.ClientSession(timeout=timeout)
-    new_tmdb = TmdbClient(
-        new_session,
-        new.tmdb_bearer_token,
-        language=new.language,
-        region=new.region,
-        include_adult=new.include_adult,
-    )
+    data = context.application.bot_data
+    session = data.get("http_session")
+    old_tmdb = data.get("tmdb")
 
-    old_session = context.application.bot_data.get("http_session")
-    context.application.bot_data["settings"] = new
-    context.application.bot_data["http_session"] = new_session
-    context.application.bot_data["tmdb"] = new_tmdb
-    configure_logging(new.log_path, new.log_level)
-    if old_session and not old_session.closed:
-        await old_session.close()
+    if session is None or session.closed or old_tmdb is None:
+        await update.effective_message.reply_text(
+            "Metadata resources are unavailable. "
+            "Configuration was not reloaded."
+        )
+        return
+
+    try:
+        new_tmdb = TmdbClient(
+            session,
+            new.tmdb_bearer_token,
+            language=new.language,
+            region=new.region,
+            include_adult=new.include_adult,
+            request_budget=old_tmdb.request_budget,
+        )
+        configure_logging(new.log_path, new.log_level)
+    except Exception:
+        LOGGER.exception("Runtime configuration reload failed")
+        await update.effective_message.reply_text(
+            "Configuration was not reloaded."
+        )
+        return
+
+    # Preserve the application-owned HTTP session and
+    # request budget. Existing metadata operations may
+    # still hold references to the previous client.
+    data["settings"] = new
+    data["tmdb"] = new_tmdb
 
     await update.effective_message.reply_text(
         "Configuration reloaded.\n"

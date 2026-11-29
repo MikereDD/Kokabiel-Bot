@@ -25,7 +25,7 @@ from handlers.common import (
     allowed,
     database,
     edit_personal_text,
-    reply_personal_text,
+    send_private_menu_text,
     settings,
     tmdb,
     user_identity,
@@ -256,7 +256,7 @@ async def mysuggestions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     entries = await database(context).list_my_suggestions(
         update.effective_chat.id, user_id
     )
-    await reply_personal_text(
+    await send_private_menu_text(
         update,
         context,
         suggestions_text(f"{user_name}’s suggestions", entries, personal=True),

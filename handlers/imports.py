@@ -26,6 +26,19 @@ from handlers.common import (
     tmdb,
     user_identity,
 )
+from handlers.import_review import (
+    ReviewDecision,
+    render_review,
+    render_review_result,
+    update_review_decisions,
+)
+from imports.review import (
+    ReviewedImportPreview,
+    ReviewDecisionError,
+    recalculate_reviewed_import,
+    SelectionVerificationFailure,
+    verify_review_selection_batch,
+)
 from handlers.import_access import (
     ImportOrigin,
     group_import_origin,
@@ -81,6 +94,8 @@ ImportSessionState = Literal[
     "ready",
     "preparing_verified",
     "verified_ready",
+    "reviewing",
+    "review_result",
     "undo_history",
     "undo_ready",
     "applying",
@@ -99,6 +114,10 @@ class PendingImport:
     origin: ImportOrigin | None = None
     expires_at: float | None = None
     undo_preview: ImportUndoPreview | None = None
+    review_selective: SelectiveImportPreview | None = None
+    review_decisions: tuple[ReviewDecision, ...] = ()
+    reviewed_preview: ReviewedImportPreview | None = None
+    review_failures: tuple[SelectionVerificationFailure, ...] = ()
 
 
 IMPORT_ACTIVATION_KEY = "kokabiel_import_activation"
@@ -446,6 +465,8 @@ def _discard_expired_member_session(context, pending) -> None:
             "awaiting_upload",
             "ready",
             "verified_ready",
+            "reviewing",
+            "review_result",
             "undo_history",
             "undo_ready",
         }
@@ -960,6 +981,9 @@ async def receive_import_document(
         processing,
         state="ready",
         preview=preview,
+        review_selective=(
+            selective if preview.review_count else None
+        ),
     )
 
     # Keep the session non-actionable while delivering
@@ -1488,6 +1512,457 @@ async def _handle_undo_action(
     return True
 
 
+
+
+async def _recalculate_review_action(
+    update,
+    context,
+    pending: PendingImport,
+) -> None:
+    """Reverify and replan within a supervised read-only operation."""
+
+    query = update.callback_query
+    preview = pending.preview
+    selective = pending.review_selective
+
+    if (
+        pending.state != "reviewing"
+        or not isinstance(preview, ImportDatabasePreview)
+        or preview.user_id != pending.user_id
+        or not isinstance(selective, SelectiveImportPreview)
+        or selective.full != preview
+        or private_import_identity(update) != pending.user_id
+    ):
+        await query.answer(
+            "That review preview is unavailable.",
+            show_alert=True,
+        )
+        return
+
+    active = replace(
+        pending,
+        state="preparing_verified",
+        reviewed_preview=None,
+    )
+
+    context.user_data[IMPORT_SESSION_KEY] = active
+
+    async def authorized():
+        if context.user_data.get(IMPORT_SESSION_KEY) is not active:
+            return False
+
+        access = await _session_import_allowed(
+            update, context, active
+        )
+
+        if context.user_data.get(IMPORT_SESSION_KEY) is not active:
+            return False
+
+        if access == "busy":
+            await _restore_busy_import_session(
+                context, active, pending
+            )
+            return False
+
+        if access != "allowed":
+            _discard_pending_import(context)
+
+            await _edit_import_message_safely(
+                query,
+                "Import authorization is unavailable. "
+                "Request /import again.",
+            )
+            return False
+
+        return True
+
+    try:
+        await query.answer("Recalculating your import preview…")
+
+        if not await authorized():
+            return
+
+        verified = await verify_review_selection_batch(
+            preview,
+            pending.review_decisions,
+            selective=selective,
+            tmdb=tmdb(context),
+        )
+
+        if not await authorized():
+            return
+
+        database_path = settings(context).database_path
+
+        def calculate():
+            snapshot = load_existing_user_snapshot(
+                database_path,
+                pending.user_id,
+            )
+
+            return recalculate_reviewed_import(
+                preview,
+                pending.review_decisions,
+                snapshot,
+                selective=selective,
+                verified_selections=verified,
+            )
+
+        result = await _run_import_worker(calculate)
+
+        if not await authorized():
+            return
+
+        token = token_hex(16)
+
+        if token == pending.token:
+            raise RuntimeError("Review token was not rotated.")
+
+        text, keyboard = render_review_result(
+            result,
+            token,
+        )
+
+        if len(text.encode("utf-16-le")) // 2 > 4096:
+            raise ValueError("Review result exceeds Telegram limit.")
+
+        next_session = replace(
+            pending,
+            token=token,
+            state="review_result",
+            reviewed_preview=result,
+            review_failures=result.verification_failures,
+        )
+
+        await query.edit_message_text(
+            text,
+            reply_markup=keyboard,
+            parse_mode=None,
+        )
+
+        if context.user_data.get(IMPORT_SESSION_KEY) is active:
+            if _member_session_expired(active):
+                _discard_pending_import(context)
+            else:
+                context.user_data[IMPORT_SESSION_KEY] = next_session
+
+    except (ReviewDecisionError, TmdbError) as exc:
+        LOGGER.warning(
+            "Import review verification unavailable for user %s (%s)",
+            pending.user_id,
+            type(exc).__name__,
+        )
+
+        try:
+            if not await authorized():
+                return
+
+            token = token_hex(16)
+
+            if token == pending.token:
+                _discard_pending_import(context)
+                return
+
+            text, keyboard = render_review(
+                preview,
+                "review",
+                token,
+                selective=selective,
+                decisions=pending.review_decisions,
+                failures=pending.review_failures,
+            )
+
+            try:
+                if isinstance(exc, TmdbError):
+                    recovery_message = (
+                        "TMDB verification is temporarily unavailable. "
+                        "Your draft decisions have been retained. "
+                        "Try recalculating again later."
+                    )
+                else:
+                    recovery_message = (
+                        "A selected identity could not be verified. "
+                        "Review or clear your selections and try again."
+                    )
+
+                await query.edit_message_text(
+                    recovery_message + "\n\n" + text,
+                    reply_markup=keyboard,
+                    parse_mode=None,
+                )
+            except Exception:
+                if context.user_data.get(IMPORT_SESSION_KEY) is active:
+                    _discard_pending_import(context)
+                return
+
+            if context.user_data.get(IMPORT_SESSION_KEY) is active:
+                if _member_session_expired(active):
+                    _discard_pending_import(context)
+                else:
+                    context.user_data[IMPORT_SESSION_KEY] = replace(
+                        pending,
+                        token=token,
+                        reviewed_preview=None,
+                    )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as recovery_exc:
+            LOGGER.warning(
+                "Import review recovery failed for user %s (%s)",
+                pending.user_id,
+                type(recovery_exc).__name__,
+            )
+
+            if context.user_data.get(IMPORT_SESSION_KEY) is active:
+                _discard_pending_import(context)
+
+                await _edit_import_message_safely(
+                    query,
+                    "Import review recovery failed. "
+                    "No import changes were applied. "
+                    "Request /import again.",
+                )
+
+    except asyncio.CancelledError:
+        if context.user_data.get(IMPORT_SESSION_KEY) is active:
+            _discard_pending_import(context)
+
+        raise
+
+    except Exception as exc:
+        LOGGER.warning(
+            "Import review recalculation failed for user %s (%s)",
+            pending.user_id,
+            type(exc).__name__,
+        )
+
+        if context.user_data.get(IMPORT_SESSION_KEY) is active:
+            _discard_pending_import(context)
+
+            await _edit_import_message_safely(
+                query,
+                "Import recalculation failed. "
+                "No import changes were applied. "
+                "Request /import again.",
+            )
+
+    finally:
+        # Never leave an abandoned recalculation active.
+        # Preserve restored, completed or replacement sessions.
+        if context.user_data.get(IMPORT_SESSION_KEY) is active:
+            _discard_pending_import(context)
+
+
+async def _handle_review_action(
+    update,
+    context,
+    pending: PendingImport,
+    action: str,
+) -> bool:
+    """Navigate review records without granting write authority."""
+
+    if action != "review" and not action.startswith("review_"):
+        return False
+
+    query = update.callback_query
+    preview = pending.preview
+
+    valid = (
+        pending.state == "reviewing"
+        or (
+            action == "review"
+            and pending.state == "ready"
+        )
+        or (
+            action == "review_resume"
+            and pending.state == "review_result"
+        )
+    )
+
+    if (
+        not valid
+        or not isinstance(preview, ImportDatabasePreview)
+        or preview.user_id != pending.user_id
+        or not preview.review_count
+        or private_import_identity(update) != pending.user_id
+    ):
+        await query.answer(
+            "That import review is unavailable.",
+            show_alert=True,
+        )
+        return True
+
+    token = token_hex(16)
+
+    if token == pending.token:
+        raise RuntimeError("Review token was not rotated.")
+
+    if action == "review_recalculate":
+        await _recalculate_review_action(
+            update, context, pending
+        )
+        return True
+
+    if action == "review_resume":
+        if pending.state != "review_result":
+            await query.answer(
+                "That review result is unavailable.",
+                show_alert=True,
+            )
+            return True
+
+        action = "review"
+
+    returning = action == "review_back"
+    decisions = pending.review_decisions
+    failures = pending.review_failures
+
+    if returning and decisions:
+        await query.answer(
+            "Clear draft decisions before returning to "
+            "the original import preview.",
+            show_alert=True,
+        )
+        return True
+
+    try:
+        if not returning:
+            updated = update_review_decisions(
+                preview,
+                action,
+                decisions,
+                selective=pending.review_selective,
+            )
+
+            if updated is not None:
+                previous = {
+                    decision.item_index: decision
+                    for decision in decisions
+                }
+
+                decisions, action = updated
+
+                current = {
+                    decision.item_index: decision
+                    for decision in decisions
+                }
+
+                failures = tuple(
+                    failure
+                    for failure in failures
+                    if failure.item_index in current
+                    and current[failure.item_index].candidate_index
+                        is not None
+                    and current[failure.item_index]
+                        == previous.get(failure.item_index)
+                )
+
+        if returning:
+            failures = ()
+            text = format_import_preview(preview)
+
+            keyboard = import_preview_keyboard(
+                preview,
+                token,
+                selective=pending.review_selective,
+            )
+
+            parse_mode = "HTML"
+
+        else:
+            text, keyboard = render_review(
+                preview,
+                action,
+                token,
+                selective=pending.review_selective,
+                decisions=decisions,
+                failures=failures,
+            )
+
+            parse_mode = None
+
+        if len(text.encode("utf-16-le")) // 2 > 4096:
+            raise ValueError("Review display exceeds Telegram limit.")
+
+    except ValueError:
+        await query.answer(
+            "That review page is unavailable.",
+            show_alert=True,
+        )
+        return True
+
+    active = replace(pending, state="processing")
+
+    next_session = replace(
+        pending,
+        token=token,
+        state="ready" if returning else "reviewing",
+        review_decisions=decisions,
+        reviewed_preview=None,
+        review_failures=failures,
+    )
+
+    context.user_data[IMPORT_SESSION_KEY] = active
+
+    try:
+        await query.answer()
+
+        authorized = await _session_import_allowed(
+            update, context, active
+        )
+
+        if context.user_data.get(IMPORT_SESSION_KEY) is not active:
+            return True
+
+        if authorized == "busy":
+            await _restore_busy_import_session(
+                context, active, pending
+            )
+            return True
+
+        if authorized != "allowed":
+            _discard_pending_import(context)
+
+            await _edit_import_message_safely(
+                query,
+                "Import authorization is unavailable. "
+                "Request /import again.",
+            )
+            return True
+
+        await query.edit_message_text(
+            text,
+            reply_markup=keyboard,
+            parse_mode=parse_mode,
+        )
+
+        if context.user_data.get(IMPORT_SESSION_KEY) is active:
+            if _member_session_expired(active):
+                _discard_pending_import(context)
+            else:
+                context.user_data[IMPORT_SESSION_KEY] = next_session
+
+    except asyncio.CancelledError:
+        if context.user_data.get(IMPORT_SESSION_KEY) is active:
+            _discard_pending_import(context)
+
+        raise
+
+    except Exception as exc:
+        LOGGER.warning(
+            "Import review delivery failed for user %s (%s)",
+            pending.user_id,
+            type(exc).__name__,
+        )
+
+        if context.user_data.get(IMPORT_SESSION_KEY) is active:
+            _discard_pending_import(context)
+
+    return True
+
+
 async def import_callback_router(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1631,6 +2106,14 @@ async def import_callback_router(
         )
         return
 
+    if await _handle_review_action(
+        update,
+        context,
+        pending,
+        action,
+    ):
+        return
+
     if await _handle_undo_action(
         update,
         context,
@@ -1643,6 +2126,7 @@ async def import_callback_router(
         pending.state not in {
             "ready",
             "verified_ready",
+            "review_result",
         }
         or pending.preview is None
     ):
@@ -1724,6 +2208,8 @@ async def import_callback_router(
                 token=confirmation_token,
                 state="verified_ready",
                 preview=selective.eligible,
+                review_selective=None,
+                review_decisions=(),
             )
 
             await query.edit_message_text(
@@ -1796,28 +2282,11 @@ async def import_callback_router(
         )
         return
 
-    if action == "review":
-        if not preview.review_count:
-            await query.answer(
-                "This preview has no review-blocking items.",
-                show_alert=True,
-            )
-            return
-
-        await query.answer(
-            (
-                f"{preview.review_count} item(s) still require review. "
-                "Kokabiel will not apply this import automatically."
-            ),
-            show_alert=True,
-        )
-        return
-
-    expected_action = (
-        "apply_verified"
-        if pending.state == "verified_ready"
-        else "apply"
-    )
+    expected_action = {
+        "ready": "apply",
+        "verified_ready": "apply_verified",
+        "review_result": "apply_reviewed",
+    }[pending.state]
 
     if action != expected_action:
         await query.answer(
@@ -1825,6 +2294,37 @@ async def import_callback_router(
             show_alert=True,
         )
         return
+
+    if pending.state == "review_result":
+        from handlers.import_tasks import IMPORT_TASK_MANAGER_KEY
+
+        application = getattr(context, "application", None)
+        manager = getattr(
+            application, "bot_data", {}
+        ).get(IMPORT_TASK_MANAGER_KEY)
+
+        reviewed = pending.reviewed_preview
+
+        if (
+            private_import_identity(update) != pending.user_id
+            or not isinstance(reviewed, ReviewedImportPreview)
+            or reviewed.original is not pending.preview
+            or reviewed.eligible.user_id != pending.user_id
+            or reviewed.eligible.source != pending.preview.source
+            or reviewed.eligible.review_count
+            or not reviewed.has_changes
+            or manager is None
+            or not manager.is_current_writer()
+        ):
+            await query.answer(
+                "That reviewed import is not authorized.",
+                show_alert=True,
+            )
+            return
+
+        # The original preview is retained for navigation only.
+        # Only the exact reviewed subset may reach the writer.
+        preview = reviewed.eligible
 
     if preview.user_id != pending.user_id:
         await query.answer(
@@ -1900,7 +2400,10 @@ async def import_callback_router(
         return
 
     try:
-        if applying.origin is not None:
+        if (
+            applying.origin is not None
+            or action == "apply_reviewed"
+        ):
             from handlers.import_tasks import import_task_manager
 
             manager = import_task_manager(context.application)

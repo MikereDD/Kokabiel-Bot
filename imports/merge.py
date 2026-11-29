@@ -150,6 +150,16 @@ def _record_key(
 ) -> tuple[str, str]:
     granularity = _granularity(record)
 
+    if (
+        record.episode_mapping_unverified
+        and record.source != "simkl"
+        and record.media_type in {"episode", "season"}
+    ):
+        return (
+            f"{granularity}:unverified-child:{record.source}:{index}",
+            "unresolved",
+        )
+
     identities = (
         (
             "tmdb",
@@ -400,9 +410,17 @@ def _merge_group(
                 field="episode_mapping",
                 values=("unverified",),
                 message=(
-                    "Simkl anime episode numbering has not "
-                    "been verified against TMDB. Episode "
-                    "history requires review."
+                    (
+                        "Simkl anime episode numbering has not "
+                        "been verified against TMDB. Episode "
+                        "history requires review."
+                    )
+                    if records[0].source == "simkl"
+                    else (
+                        "Parent-series identity has not been "
+                        "verified. Child identifiers cannot "
+                        "establish a series identity."
+                    )
                 ),
             )
         )

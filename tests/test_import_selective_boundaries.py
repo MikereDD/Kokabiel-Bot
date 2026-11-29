@@ -16,7 +16,7 @@ from tests.test_import_selective import (
 
 
 class SelectiveImportBoundaryTests(unittest.TestCase):
-    def test_transitive_identifier_dependencies(self):
+    def test_contradictory_canonical_dependency_component(self):
         blocked = unresolved(
             media_type="tv",
             title="First Alias",
@@ -47,7 +47,95 @@ class SelectiveImportBoundaryTests(unittest.TestCase):
         )
 
         self.assertEqual(len(preview.excluded), 3)
+        self.assertEqual(preview.full.review_count, 3)
+        self.assertEqual(preview.dependency_excluded_count, 0)
+        self.assertEqual(preview.excluded_raw_record_count, 3)
+        self.assertEqual(preview.full.raw_record_count, 4)
+        self.assertEqual(preview.eligible.raw_record_count, 1)
+
+        self.assertEqual(
+            tuple(item.resolution for item in preview.excluded),
+            (blocked, bridge, episode),
+        )
+
+        for item in preview.excluded:
+            self.assertTrue(item.needs_review)
+            self.assertFalse(item.has_changes)
+            self.assertEqual(item.media_action, "none")
+            self.assertEqual(item.state_action, "none")
+            self.assertEqual(item.rating_action, "none")
+            self.assertEqual(item.episode_additions, ())
+            self.assertIn(
+                "canonical_identity_conflict",
+                {notice.code for notice in item.notices},
+            )
+
+        self.assertEqual(len(preview.eligible.items), 1)
+        self.assertEqual(preview.eligible.media_add_count, 1)
+        self.assertEqual(preview.eligible.state_add_count, 1)
+        self.assertEqual(preview.eligible.rating_add_count, 0)
+        self.assertEqual(preview.eligible.review_count, 0)
+        self.assertEqual(preview.eligible.episode_add_count, 0)
+        self.assertEqual(
+            preview.eligible.items[0].resolution,
+            unrelated,
+        )
+
+    def test_transitive_identifier_dependencies(self):
+        blocked = unresolved(
+            media_type="tv",
+            title="First Alias",
+            imdb_id="tt1000001",
+        )
+
+        bridge = resolved(
+            "tv", 200, "Second Alias",
+            imdb_id="tt1000001",
+            simkl_id=500,
+            status="completed",
+        )
+
+        episode = resolved(
+            "episode", 200, "Third Alias",
+            simkl_id=500,
+            season=1,
+            episode=1,
+        )
+
+        unrelated = resolved(
+            "movie", 100, "Unrelated Film"
+        )
+
+        preview = build_selective_import_preview(
+            resolution(blocked, bridge, episode, unrelated),
+            empty_snapshot(),
+        )
+
+        self.assertEqual(len(preview.excluded), 3)
+        self.assertEqual(preview.full.review_count, 1)
         self.assertEqual(preview.dependency_excluded_count, 2)
+        self.assertEqual(preview.excluded_raw_record_count, 3)
+        self.assertEqual(preview.full.raw_record_count, 4)
+        self.assertEqual(preview.eligible.raw_record_count, 1)
+
+        self.assertEqual(
+            tuple(item.resolution for item in preview.excluded),
+            (blocked, bridge, episode),
+        )
+
+        self.assertTrue(preview.excluded[0].needs_review)
+        self.assertFalse(preview.excluded[1].needs_review)
+        self.assertFalse(preview.excluded[2].needs_review)
+
+        for item in preview.full.items:
+            self.assertNotIn(
+                "canonical_identity_conflict",
+                {notice.code for notice in item.notices},
+            )
+
+        self.assertEqual(len(preview.eligible.items), 1)
+        self.assertEqual(preview.eligible.media_add_count, 1)
+        self.assertEqual(preview.eligible.state_add_count, 1)
         self.assertEqual(preview.eligible.review_count, 0)
         self.assertEqual(preview.eligible.episode_add_count, 0)
         self.assertEqual(

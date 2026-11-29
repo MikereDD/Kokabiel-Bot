@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -123,48 +125,237 @@ IDENTITY_CONFLICT_FIELDS = frozenset(
 )
 
 
-async def resolve_import_plan(
-    plan: ImportPlan,
-    tmdb: ResolutionTmdb,
-) -> ResolutionPreview:
-    """
-    Resolve an import plan to canonical TMDB identities.
+class _CoalescingMetadata:
+    """Import-scoped request coalescing for the experiment."""
 
-    This is preview-only. It performs read-only TMDB queries and never writes
-    to Kokabiel's database or modifies the import plan.
-    """
+    def __init__(self, client, limit):
+        self.client = client
+        self.semaphore = asyncio.Semaphore(limit)
+        self.requests = {}
 
-    resolved_items = []
+    async def _perform(self, name, args, kwargs):
+        async with self.semaphore:
+            return await getattr(
+                self.client,
+                name,
+            )(*args, **kwargs)
 
-    lookup_cache: dict[
-        tuple[MediaType, int],
-        SearchResult | None,
-    ] = {}
-
-    imdb_cache: dict[str, tuple[SearchResult, ...]] = {}
-    tvdb_cache: dict[int, tuple[SearchResult, ...]] = {}
-    title_cache: dict[
-        tuple[MediaType | None, str],
-        tuple[SearchResult, ...],
-    ] = {}
-
-    for item in plan.items:
-        resolved_items.append(
-            await _resolve_item(
-                item,
-                tmdb,
-                lookup_cache=lookup_cache,
-                imdb_cache=imdb_cache,
-                tvdb_cache=tvdb_cache,
-                title_cache=title_cache,
-            )
+    async def _request(self, name, *args, **kwargs):
+        key = (
+            name,
+            args,
+            tuple(sorted(kwargs.items())),
         )
 
-    return ResolutionPreview(
-        source=plan.source,
-        raw_record_count=plan.raw_record_count,
-        items=tuple(resolved_items),
+        task = self.requests.get(key)
+
+        if task is None:
+            task = asyncio.create_task(
+                self._perform(
+                    name,
+                    args,
+                    kwargs,
+                )
+            )
+
+            self.requests[key] = task
+
+        return await asyncio.shield(task)
+
+    async def lookup_result(self, media_type, tmdb_id):
+        return await self._request(
+            "lookup_result",
+            media_type,
+            tmdb_id,
+        )
+
+    async def find_by_imdb(self, imdb_id, limit=8):
+        return await self._request(
+            "find_by_imdb",
+            imdb_id,
+            limit=limit,
+        )
+
+    async def find_by_tvdb(self, tvdb_id, limit=8):
+        return await self._request(
+            "find_by_tvdb",
+            tvdb_id,
+            limit=limit,
+        )
+
+    async def search_movie(self, query, limit=8):
+        return await self._request(
+            "search_movie",
+            query,
+            limit=limit,
+        )
+
+    async def search_tv(self, query, limit=8):
+        return await self._request(
+            "search_tv",
+            query,
+            limit=limit,
+        )
+
+    async def search_multi(self, query, limit=8):
+        return await self._request(
+            "search_multi",
+            query,
+            limit=limit,
+        )
+
+    async def close(self):
+        tasks = tuple(self.requests.values())
+
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+        if tasks:
+            await asyncio.gather(
+                *tasks,
+                return_exceptions=True,
+            )
+
+
+class _HardenedMetadata(_CoalescingMetadata):
+    """Coalesce outstanding requests without retaining successful tasks."""
+
+    def __init__(self, client, limit):
+        super().__init__(client, limit)
+
+        self.peak_registry = 0
+        self.registry_before_close = None
+
+    async def _request(self, name, *args, **kwargs):
+        key = (
+            name,
+            args,
+            tuple(sorted(kwargs.items())),
+        )
+
+        task = self.requests.get(key)
+
+        if task is None:
+            task = asyncio.create_task(
+                self._perform(
+                    name,
+                    args,
+                    kwargs,
+                )
+            )
+
+            self.requests[key] = task
+
+            self.peak_registry = max(
+                self.peak_registry,
+                len(self.requests),
+            )
+
+        try:
+            return await asyncio.shield(task)
+
+        finally:
+            # Successful responses and confirmed 404s are
+            # immediately cached by the existing resolver.
+            #
+            # There is no intervening await between returning
+            # this response and the caller's cache assignment.
+            #
+            # Keep outstanding tasks and unexpected failures
+            # registered until supervised cleanup.
+            if (
+                task.done()
+                and not task.cancelled()
+                and self.requests.get(key) is task
+            ):
+                error = task.exception()
+
+                if (
+                    error is None
+                    or (
+                        name == "lookup_result"
+                        and isinstance(error, TmdbError)
+                        and error.is_not_found
+                    )
+                ):
+                    self.requests.pop(key)
+
+    async def close(self):
+        self.registry_before_close = len(
+            self.requests
+        )
+
+        await super().close()
+
+        self.requests.clear()
+
+
+async def _drain_owned_tasks(tasks, metadata):
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+
+    try:
+        await asyncio.gather(
+            *tasks,
+            return_exceptions=True,
+        )
+
+    finally:
+        await metadata.close()
+
+
+async def _protected_cleanup(tasks, metadata):
+    """Finish cleanup despite additional parent cancellation."""
+
+    cleanup = asyncio.create_task(
+        _drain_owned_tasks(
+            tasks,
+            metadata,
+        )
     )
+
+    interrupted = False
+
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+
+        except asyncio.CancelledError:
+            interrupted = True
+
+    # Retrieve and propagate any cleanup failure.
+    cleanup.result()
+
+    if interrupted:
+        raise asyncio.CancelledError
+
+
+async def resolve_import_plan(plan: ImportPlan, tmdb: ResolutionTmdb) -> ResolutionPreview:
+    """Resolve an import plan to canonical TMDB identities.
+
+This is preview-only. It performs read-only TMDB queries and never writes
+to Kokabiel's database or modifies the import plan."""
+    workers = 4
+    metadata = _HardenedMetadata(tmdb, workers)
+    lookup_cache = {}
+    imdb_cache = {}
+    tvdb_cache = {}
+    title_cache = {}
+    items = iter(enumerate(plan.items))
+    results = [None] * len(plan.items)
+
+    async def worker():
+        for index, item in items:
+            results[index] = await _resolve_item(item, metadata, lookup_cache=lookup_cache, imdb_cache=imdb_cache, tvdb_cache=tvdb_cache, title_cache=title_cache)
+    tasks = [asyncio.create_task(worker()) for _ in range(min(workers, len(plan.items)))]
+    try:
+        await asyncio.gather(*tasks)
+        assert all((result is not None for result in results))
+        return ResolutionPreview(source=plan.source, raw_record_count=plan.raw_record_count, items=tuple(results))
+    finally:
+        await _protected_cleanup(tasks, metadata)
 
 
 async def _resolve_item(
@@ -185,13 +376,22 @@ async def _resolve_item(
     record = item.proposed
 
     if record.episode_mapping_unverified:
-        return _review(
-            item,
-            reason=(
+        if record.source == "simkl":
+            reason = (
                 "Simkl anime episode numbering has not "
                 "been verified against TMDB. Episode "
                 "history requires review."
-            ),
+            )
+        else:
+            reason = (
+                "Parent-series identity has not been verified. "
+                "Child identifiers cannot establish a series "
+                "identity. Correct the export or skip this record."
+            )
+
+        return _review(
+            item,
+            reason=reason,
         )
 
     identity_conflicts = {
@@ -262,6 +462,20 @@ async def _resolve_item(
                 ),
             )
 
+        if (
+            result.media_type != expected_type
+            or type(result.tmdb_id) is not int
+            or result.tmdb_id != record.tmdb_id
+        ):
+            return _review(
+                item,
+                method="tmdb_id",
+                reason=(
+                    "TMDB lookup returned an unexpected "
+                    "canonical identity."
+                ),
+            )
+
         if not _claimed_identity_consistent(
             item,
             result,
@@ -274,6 +488,22 @@ async def _resolve_item(
                     "Supplied TMDB ID exists, but its title/year "
                     "conflicts with the export record."
                 ),
+            )
+
+        external_conflict = await _verify_external_claims(
+            item,
+            result,
+            tmdb,
+            imdb_cache=imdb_cache,
+            tvdb_cache=tvdb_cache,
+        )
+
+        if external_conflict is not None:
+            return _review(
+                item,
+                method="tmdb_id",
+                candidates=(result,),
+                reason=external_conflict,
             )
 
         return _resolved(
@@ -316,6 +546,22 @@ async def _resolve_item(
                         "IMDb ID resolved uniquely, but the TMDB "
                         "title/year conflicts with the export record."
                     ),
+                )
+
+            external_conflict = await _verify_external_claims(
+                item,
+                candidate,
+                tmdb,
+                imdb_cache=imdb_cache,
+                tvdb_cache=tvdb_cache,
+            )
+
+            if external_conflict is not None:
+                return _review(
+                    item,
+                    method="imdb_id",
+                    candidates=(candidate,),
+                    reason=external_conflict,
                 )
 
             return _resolved(
@@ -399,6 +645,22 @@ async def _resolve_item(
                         "TVDB ID resolved uniquely, but the TMDB "
                         "title/year conflicts with the export record."
                     ),
+                )
+
+            external_conflict = await _verify_external_claims(
+                item,
+                candidate,
+                tmdb,
+                imdb_cache=imdb_cache,
+                tvdb_cache=tvdb_cache,
+            )
+
+            if external_conflict is not None:
+                return _review(
+                    item,
+                    method="tvdb_id",
+                    candidates=(candidate,),
+                    reason=external_conflict,
                 )
 
             return _resolved(
@@ -489,6 +751,77 @@ async def _resolve_item(
             "manual confirmation is required."
         ),
     )
+
+
+async def _verify_external_claims(
+    item: ImportPlanItem,
+    candidate: SearchResult,
+    tmdb: ResolutionTmdb,
+    *,
+    imdb_cache: dict[str, tuple[SearchResult, ...]],
+    tvdb_cache: dict[int, tuple[SearchResult, ...]],
+) -> str | None:
+    """Require every supplied verifiable external ID to support
+    the proposed canonical identity.
+
+    A missing or contradictory result requires review.
+    Service failures propagate. Caches are scoped to one import.
+    """
+    record = item.proposed
+    canonical = (
+        candidate.media_type,
+        candidate.tmdb_id,
+    )
+
+    if record.imdb_id:
+        if record.imdb_id not in imdb_cache:
+            imdb_cache[record.imdb_id] = tuple(
+                await tmdb.find_by_imdb(
+                    record.imdb_id,
+                    limit=8,
+                )
+            )
+
+        matches = imdb_cache[record.imdb_id]
+
+        if not any(
+            (match.media_type, match.tmdb_id) == canonical
+            for match in matches
+        ):
+            return (
+                "Supplied IMDb ID does not verify the "
+                "proposed TMDB identity. Correct the export "
+                "or skip this record."
+            )
+
+    if record.tvdb_id is not None:
+        if candidate.media_type != "tv":
+            return (
+                "Supplied TVDB ID is incompatible with "
+                "the proposed movie identity."
+            )
+
+        if record.tvdb_id not in tvdb_cache:
+            tvdb_cache[record.tvdb_id] = tuple(
+                await tmdb.find_by_tvdb(
+                    record.tvdb_id,
+                    limit=8,
+                )
+            )
+
+        matches = tvdb_cache[record.tvdb_id]
+
+        if not any(
+            (match.media_type, match.tmdb_id) == canonical
+            for match in matches
+        ):
+            return (
+                "Supplied TVDB ID does not verify the "
+                "proposed TMDB identity. Correct the export "
+                "or skip this record."
+            )
+
+    return None
 
 
 async def _title_candidates(

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
+from email.utils import parsedate_to_datetime
 from datetime import date as calendar_date
 from collections.abc import Iterable
 from typing import Any
@@ -27,6 +29,63 @@ DOCUMENTARY_GENRE_ID = 99
 CACHE_SECONDS = 600.0
 
 
+MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
+
+
+def _retry_after_seconds(
+    value: str | None,
+    *,
+    now: float | None = None,
+) -> float | None:
+    """Interpret a bounded Retry-After delay or HTTP date."""
+
+    if not isinstance(value, str):
+        return None
+
+    value = value.strip()
+
+    if not value:
+        return None
+
+    if value.isascii() and value.isdecimal():
+        # Remove leading zeros before checking magnitude.
+        # Never convert arbitrarily large integers to float.
+        digits = value.lstrip("0") or "0"
+        maximum = str(MAX_RETRY_AFTER_SECONDS)
+
+        if len(digits) > len(maximum):
+            return None
+
+        if len(digits) == len(maximum) and digits > maximum:
+            return None
+
+        return float(int(digits))
+
+    try:
+        parsed = parsedate_to_datetime(value)
+
+        if parsed.tzinfo is None:
+            return None
+
+        timestamp = parsed.timestamp()
+
+        if now is None:
+            now = time.time()
+
+        delay = timestamp - now
+
+        if not math.isfinite(delay):
+            return None
+
+        if delay > MAX_RETRY_AFTER_SECONDS:
+            return None
+
+        return max(0.0, delay)
+
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
 class TmdbError(RuntimeError):
     """Raised when a TMDB request fails or returns malformed data."""
 
@@ -44,6 +103,18 @@ class TmdbError(RuntimeError):
         return self.status_code == 404
 
 
+class TmdbRequestBudget:
+    """Request scheduling state shared across metadata client generations."""
+
+    def __init__(self) -> None:
+        self.semaphore = asyncio.Semaphore(4)
+        self.start_lock = asyncio.Lock()
+        self.start_interval = 0.05
+        self.next_start = 0.0
+        self.blocked_until = 0.0
+        self.rate_limit_fallback_seconds = 5.0
+
+
 class TmdbClient:
     def __init__(
         self,
@@ -53,6 +124,7 @@ class TmdbClient:
         language: str = "en-US",
         region: str = "US",
         include_adult: bool = False,
+        request_budget: TmdbRequestBudget | None = None,
     ) -> None:
         self._session = session
         self._bearer_token = bearer_token
@@ -62,7 +134,73 @@ class TmdbClient:
         self._details_cache: dict[tuple[str, int], tuple[float, MediaDetails]] = {}
         self._season_cache: dict[tuple[int, int], tuple[float, SeasonDetails]] = {}
 
+        self.request_budget = (
+            request_budget
+            if request_budget is not None
+            else TmdbRequestBudget()
+        )
+
+
+    @property
+    def _blocked_until(self) -> float:
+        return self.request_budget.blocked_until
+
+    @property
+    def _rate_limit_fallback_seconds(self) -> float:
+        return self.request_budget.rate_limit_fallback_seconds
+
+    @_rate_limit_fallback_seconds.setter
+    def _rate_limit_fallback_seconds(self, value: float) -> None:
+        self.request_budget.rate_limit_fallback_seconds = value
+
+    def _reject_during_cooldown(self) -> None:
+        if asyncio.get_running_loop().time() < self.request_budget.blocked_until:
+            raise TmdbError(
+                "TMDB request cooldown is active. Please retry later.",
+                status_code=429,
+            )
+
+    def _record_rate_limit(self, retry_after: str | None) -> None:
+        requested = _retry_after_seconds(retry_after)
+
+        delay = self.request_budget.rate_limit_fallback_seconds
+
+        if requested is not None:
+            delay = max(delay, requested)
+
+        self.request_budget.blocked_until = max(
+            self.request_budget.blocked_until,
+            asyncio.get_running_loop().time() + delay,
+        )
+
     async def _get(self, path: str, **params: Any) -> dict[str, Any]:
+        """Apply the shared client request budget and start pacing."""
+
+        self._reject_during_cooldown()
+
+        async with self.request_budget.semaphore:
+            async with self.request_budget.start_lock:
+                self._reject_during_cooldown()
+
+                loop = asyncio.get_running_loop()
+
+                while True:
+                    delay = self.request_budget.next_start - loop.time()
+
+                    if delay <= 0:
+                        break
+
+                    await asyncio.sleep(delay)
+
+                self._reject_during_cooldown()
+
+                self.request_budget.next_start = (
+                    loop.time() + self.request_budget.start_interval
+                )
+
+            return await self._get_unbudgeted(path, **params)
+
+    async def _get_unbudgeted(self, path: str, **params: Any) -> dict[str, Any]:
         query = {"language": self._language, **params}
         headers = {
             "Authorization": f"Bearer {self._bearer_token}",
@@ -72,8 +210,20 @@ class TmdbClient:
             async with self._session.get(
                 f"{API_BASE}{path}", headers=headers, params=query
             ) as response:
+                if response.status == 429:
+                    headers = getattr(response, "headers", {})
+                    self._record_rate_limit(headers.get("Retry-After"))
+
                 try:
                     payload = await response.json(content_type=None)
+                except (TimeoutError, aiohttp.ClientError) as exc:
+                    if response.status >= 400:
+                        raise TmdbError(
+                            f"TMDB request failed: HTTP {response.status}",
+                            status_code=response.status,
+                        ) from exc
+
+                    raise
                 except (ValueError, UnicodeError) as exc:
                     if response.status >= 400:
                         raise TmdbError(

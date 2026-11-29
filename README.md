@@ -4,7 +4,7 @@
 
 # Kokabiel
 
-[![Version](https://img.shields.io/badge/version-0.2.1-gold)](https://github.com/MikereDD/Kokabiel-Bot/releases)
+[![Version](https://img.shields.io/badge/version-0.3.0-gold)](https://github.com/MikereDD/Kokabiel-Bot/releases)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
 ![Platform](https://img.shields.io/badge/platform-Telegram-26A5E4)
 ![Library](https://img.shields.io/badge/python--telegram--bot-22.x-blue)
@@ -16,9 +16,9 @@
 
 **Command-driven discovery · Personal progress · Group watchlists · TMDB-powered metadata**
 
-**Current version: `v0.2.1`**
+**Current version: `v0.3.0`**
 
-[Release notes](docs/releases/v0.2.1.md)
+[Release notes](docs/releases/v0.3.0.md)
 
 </div>
 
@@ -55,20 +55,57 @@ production, and interacts with Kokabiel through explicit controls.
 - Private tracker imports for members of authorized groups.
 - User-scoped import history and transactional undo.
 - Conservative preservation of personal records modified after import.
+- Interactive review of unresolved, ambiguous and conflicting import records.
+- Fresh verification of eligible manual identity selections.
+- Incremental reconciliation against existing personal library activity.
+- Canonical identity and dependency-aware conflict isolation.
+- Independent management of series watchlists and episode progress.
+- Private personal menus with current group membership verification.
+- Shared TMDB request limits, cooldown handling and transport safeguards.
 
 ## Commands
 
 | Area | Commands |
 | --- | --- |
 | Discovery | `/movie <title>` · `/tv <title>` · `/documentary <title>` · `/search <title>` · `/random` |
-| Personal | `/mywatchlist` · `/watched` · `/myprogress` · `/mysuggestions` |
+| Personal | `/mylibrary` · `/mywatchlist` · `/watched` · `/myprogress` · `/myratings` · `/myreleases` · `/mysuggestions` |
 | Group | `/watchlist` · `/suggestions` |
 | Imports | `/import` (authorized group or owner-private chat) |
-| General | `/about` · `/help` |
+| General | `/start` · `/about` · `/help` |
 | Owner | `/adminhelp` · `/whoami` · `/groups` · `/leave` · `/leavechat <chat_id>` · `/status` · `/reload` · `/restart` · `/shutdown` |
 
 Destructive or disruptive owner actions require confirmation. Sensitive runtime
 commands are restricted to Kokabiel's private chat.
+
+## Personal Media Library and Release Intelligence
+
+Kokabiel provides an interactive, paginated personal media
+library with category filters, sorting, viewing progress,
+watchlists and ratings.
+
+Commands:
+
+- `/mylibrary` — browse your complete personal library.
+- `/mywatchlist` — browse your personal watchlist.
+- `/watched` — browse watched titles.
+- `/myprogress` — browse viewing progress.
+- `/myratings` — browse your personal ratings.
+- `/myreleases` — view upcoming releases from tracked titles.
+
+The release schedule supports 7, 30 and 90-day windows,
+persistent metadata caching and user-requested refresh.
+Choose a single batch or refresh all tracked titles with
+background progress reporting.
+
+Series watchlist membership is independent of viewing progress.
+Adding a title to My Watchlist does not prevent tracking its episodes,
+and progress changes do not automatically remove that explicit
+watchlist membership.
+
+Use Remove from My Watchlist when you want to remove the title.
+
+See [Media Library and Release Intelligence](docs/media-library-release-intelligence.md)
+for behavior, metadata limitations and migration information.
 
 ## Tracker imports
 
@@ -88,9 +125,28 @@ Ordinary members do not receive general private-command access.
 Kokabiel prepares a preview before applying imported personal
 watchlists, watched states, ratings, and supported episode history.
 
-When records require review, eligible records can be prepared
-and approved separately. Related records with unresolved
-identities or conflicts are conservatively excluded.
+When records require review, open the interactive review
+dashboard to inspect unresolved identities, ambiguous matches,
+conflicting identifiers and associated excluded records.
+
+Eligible identity candidates can be selected and verified.
+Individual blockers can be skipped, or undecided blockers
+can be excluded together before recalculating the preview.
+
+The recalculated preview reconciles against the user's current
+personal library, including manually recorded activity and
+previous imports.
+
+Only the exact eligible preview may be approved. Related
+records with unresolved identities or conflicting claims
+are conservatively excluded.
+
+Repeated and overlapping imports are reconciled without
+duplicating verified personal activity. Conflicting ratings
+are not silently overwritten, and episode history is additive.
+
+See [Interactive Import Review](docs/import-interactive-review.md)
+for the complete workflow and limitations.
 
 Simkl anime episode mappings require review rather than
 assuming that source episode numbers match TMDB.
@@ -133,11 +189,24 @@ Keep **Privacy Mode enabled** in BotFather:
 3. Select Kokabiel.
 4. Choose **Enable**.
 
-Kokabiel does not require Telegram administrator status for its normal feature
-set. Member imports additionally require successful verification of the
-requesting user's current group membership. Telegram only guarantees
-membership lookup for other users when the bot is a group administrator.
-If verification is unavailable, member imports are denied.
+Kokabiel does not require Telegram administrator status for ordinary
+discovery and shared group features.
+
+Member imports and private personal menus require an explicitly
+authorized group and verifiable current membership. Ordinary members
+do not receive unrestricted private-command access.
+
+Telegram only guarantees membership lookup for other users when
+the bot is a group administrator. If verification is unavailable,
+the protected interaction fails closed.
+
+Personal menus are delivered privately. Where private delivery is
+unavailable, a neutral group response may direct the member to
+open Kokabiel privately. Personal ratings, progress and import
+details are not disclosed through this fallback.
+
+Private interaction does not change the existing group watchlist,
+suggestion and aggregate-rating features.
 
 ## Supported runtime
 
@@ -256,8 +325,27 @@ asset details.
 From the repository root:
 
 ```bash
-python -m compileall -q .
-python -m unittest discover -s tests -v
+python -B -W error::ResourceWarning - <<'PYTEST'
+import importlib
+import sys
+import unittest
+from pathlib import Path
+
+loader = unittest.TestLoader()
+suite = unittest.TestSuite()
+
+for path in sorted(Path("tests").rglob("test_*.py")):
+    module = importlib.import_module(
+        ".".join(path.with_suffix("").parts)
+    )
+    suite.addTests(loader.loadTestsFromModule(module))
+
+if loader.errors:
+    raise RuntimeError(loader.errors)
+
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+sys.exit(0 if result.wasSuccessful() else 1)
+PYTEST
 ```
 
 For behavior that depends on Telegram, TMDB, and real group state, use the live
@@ -281,27 +369,3 @@ See [`LICENSE.md`](LICENSE.md) for the complete source-code notice.
 **Kokabiel · Typezer∅**
 
 </div>
-
-
-## Personal Media Library and Release Intelligence
-
-Kokabiel provides an interactive, paginated personal media
-library with category filters, sorting, viewing progress,
-watchlists and ratings.
-
-Commands:
-
-- `/mylibrary` — browse your complete personal library.
-- `/mywatchlist` — browse your personal watchlist.
-- `/watched` — browse watched titles.
-- `/myprogress` — browse viewing progress.
-- `/myratings` — browse your personal ratings.
-- `/myreleases` — view upcoming releases from tracked titles.
-
-The release schedule supports 7, 30 and 90-day windows,
-persistent metadata caching and user-requested refresh.
-Choose a single batch or refresh all tracked titles with
-background progress reporting.
-
-See [Media Library and Release Intelligence](docs/media-library-release-intelligence.md)
-for behavior, metadata limitations and migration information.

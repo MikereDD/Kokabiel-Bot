@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from imports.identity import canonical_identity_conflicts
 from imports.resolve import (
     ResolutionPreview,
     ResolvedImportItem,
@@ -419,10 +420,73 @@ def preview_database_import(
     )
 
 
+class _WorkingPreviewSnapshot:
+    """Private mutable simulation state for one preview calculation."""
+
+    def __init__(self, snapshot: ExistingUserSnapshot) -> None:
+        self.user_id = snapshot.user_id
+        self.states = dict(snapshot.states)
+        self.ratings = dict(snapshot.ratings)
+        self.episodes = dict(snapshot.episodes)
+        self.media = set(snapshot.media)
+
+
+def _advance_working_snapshot(
+    snapshot: _WorkingPreviewSnapshot,
+    item: ImportDbPreviewItem,
+) -> None:
+    """Advance only the private state using an eligible preview item."""
+
+    if item.media_type is None or item.tmdb_id is None:
+        return
+
+    key = (item.media_type, item.tmdb_id)
+
+    if item.media_action == "add":
+        snapshot.media.add(key)
+
+    if item.state_action != "none":
+        previous = snapshot.states.get(key)
+
+        snapshot.states[key] = ExistingPersonalState(
+            watchlist=item.after_watchlist,
+            viewing_status=item.after_status,
+            updated_at=(
+                previous.updated_at
+                if previous is not None
+                else "<planned>"
+            ),
+        )
+
+    if item.episode_additions:
+        existing = set(
+            snapshot.episodes.get(
+                item.tmdb_id,
+                frozenset(),
+            )
+        )
+
+        existing.update(item.episode_additions)
+        snapshot.episodes[item.tmdb_id] = frozenset(existing)
+
+    if (
+        item.rating_action == "add"
+        and item.proposed_rating is not None
+    ):
+        snapshot.ratings[key] = ExistingRating(
+            rating=item.proposed_rating,
+            rated_at="<planned>",
+        )
+
+
 def build_database_preview(
     resolution: ResolutionPreview,
     snapshot: ExistingUserSnapshot,
 ) -> ImportDatabasePreview:
+    identity_conflicts = canonical_identity_conflicts(
+        resolution.items
+    )
+
     canonical_counts: dict[
         tuple[str, int, str],
         int,
@@ -445,24 +509,24 @@ def build_database_preview(
             + 1
         )
 
-    working_snapshot = ExistingUserSnapshot(
-        user_id=snapshot.user_id,
-        states=dict(snapshot.states),
-        ratings=dict(snapshot.ratings),
-        episodes=dict(snapshot.episodes),
-        media=frozenset(snapshot.media),
-    )
+    working_snapshot = _WorkingPreviewSnapshot(snapshot)
 
     planned_items: list[
         ImportDbPreviewItem
     ] = []
 
-    for item in resolution.items:
-        planned = _preview_item(
-            item,
-            working_snapshot,
-            canonical_counts,
-        )
+    for index, item in enumerate(resolution.items):
+        if index in identity_conflicts:
+            planned = _canonical_conflict_preview_item(
+                item,
+                identity_conflicts[index],
+            )
+        else:
+            planned = _preview_item(
+                item,
+                working_snapshot,
+                canonical_counts,
+            )
 
         planned_items.append(
             planned
@@ -472,11 +536,9 @@ def build_database_preview(
         # subsequent records in the same import from planning duplicate media
         # rows, user-state rows, ratings or episode keys.
         if not planned.needs_review:
-            working_snapshot = (
-                _snapshot_after_preview_item(
-                    working_snapshot,
-                    planned,
-                )
+            _advance_working_snapshot(
+                working_snapshot,
+                planned,
             )
 
     return ImportDatabasePreview(
@@ -486,6 +548,68 @@ def build_database_preview(
             resolution.raw_record_count
         ),
         items=tuple(planned_items),
+    )
+
+
+def _canonical_conflict_preview_item(
+    item: ResolvedImportItem,
+    identities: tuple[tuple[str, int], ...],
+) -> ImportDbPreviewItem:
+    # Bound the explanation size for large contradictory
+    # components. Full original identity evidence remains
+    # available in the resolution inventory.
+    shown = ", ".join(
+        f"{media_type}:{tmdb_id}"
+        for media_type, tmdb_id in identities[:4]
+    )
+
+    if len(identities) > 4:
+        shown += f" (+{len(identities) - 4} more)"
+
+    notices = [
+        ImportDbNotice(
+            severity="review",
+            code="canonical_identity_conflict",
+            message=(
+                "Linked import records establish contradictory "
+                "canonical TMDB identities: "
+                + shown
+                + ". Correct the source identity data before importing."
+            ),
+        )
+    ]
+
+    if item.status != "resolved" or item.resolved is None:
+        notices.append(
+            ImportDbNotice(
+                severity="review",
+                code="resolution_" + item.status,
+                message=item.reason,
+            )
+        )
+
+    for conflict in item.plan_item.conflicts:
+        notices.append(
+            ImportDbNotice(
+                severity="review",
+                code="source_conflict_" + conflict.field,
+                message=conflict.message,
+            )
+        )
+
+    return _empty_preview_item(
+        item,
+        notices,
+        media_type=(
+            item.resolved.media_type
+            if item.resolved is not None
+            else None
+        ),
+        tmdb_id=(
+            item.resolved.tmdb_id
+            if item.resolved is not None
+            else None
+        ),
     )
 
 
@@ -598,7 +722,7 @@ def _canonical_key(
 
 def _preview_item(
     item: ResolvedImportItem,
-    snapshot: ExistingUserSnapshot,
+    snapshot: ExistingUserSnapshot | _WorkingPreviewSnapshot,
     canonical_counts: dict[
         tuple[str, int, str],
         int,

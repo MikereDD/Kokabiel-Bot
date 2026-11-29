@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.3.0 — Interactive Tracker Import Review & Personal Library Integrity
+
+### Added
+
+- Interactive private review of unresolved, ambiguous and conflicting tracker records.
+- Fresh verification of eligible manual identity selections.
+- Individual and bulk exclusion of undecided review blockers.
+- Recalculation of the reviewed import preview against current personal state.
+- Separate reviewed-import approval bound to the exact eligible preview.
+- Canonical identity reconciliation across Simkl, Trakt, IMDb and Letterboxd.
+- Dependency-aware isolation of conflicting identifiers and unverified episode mappings.
+- Private delivery of protected personal menus for authorized group members.
+- Explicit, replay-resistant Add and Remove watchlist actions.
+
+### Changed
+
+- Series watchlists and viewing progress are independently managed.
+- Episode, season and series progress changes preserve explicit watchlist membership.
+- Existing personal state is reconciled regardless of whether it originated from manual activity or a previous import.
+- Metadata resolution uses bounded asynchronous processing and shared request coordination.
+- Review recalculation avoids unnecessary repeated snapshot copying.
+
+### Fixed
+
+- Conflicting canonical identity claims cannot bypass reviewed or selective import safeguards.
+- Stale, duplicate and superseded watchlist actions cannot reverse the intended selection.
+- Protected personal actions revalidate authorization after metadata resolution.
+- Revoked authorization after callback acknowledgement cannot trigger a second acknowledgement in the corrected paths.
+- TMDB HTTP status classification survives applicable response-body transport failures.
+- Rate-limit cooldown and request budgets remain coordinated across client replacement.
+
+### Security and integrity
+
+- Preserve user isolation, existing personal ratings and verified episode history.
+- Retain transactional application, verified backups, stale-preview rejection and rollback.
+- Retain import journals and transactional undo for eligible personal changes.
+- Preserve other users' personal records and shared media metadata.
+- Keep ordinary member access separate from owner privileges.
+- Reject protected member interactions when current membership cannot be verified.
+
+### Validation
+
+- 909 permanent regression tests across 72 modules.
+- Native ARM: 909/909 normal and 909/909 optimized executions passed.
+- Independent x86_64: 909/909 normal and 909/909 optimized executions passed.
+- All nine tracked correction dispositions independently closed.
+- 17 final independent acceptance checks passed in repeated normal and optimized runs.
+- 33 authorization revocation cases passed in both execution modes.
+- Five deliberately reintroduced defects detected in normal and optimized execution.
+- No new material findings in the final independent confirmation.
+
+### Compatibility
+
+- Includes private member import and transactional undo improvements developed under 0.2.1.
+- No additional database schema change is required by interactive import review.
+- Upgrades from 0.2.0 include the additive import journal migration introduced during 0.2.1 development.
+- Existing tracker formats, external configuration and supported Linux runtime are retained.
+- Controlled deployment and live Telegram acceptance are required separately.
+
 ## 0.2.1 — 2026-11-25
 
 ### Added

@@ -66,6 +66,39 @@ SIMKL_SERIES = {
 class CountingTmdb:
     def __init__(self) -> None:
         self.lookup_calls = 0
+        self.imdb_calls = 0
+        self.tvdb_calls = 0
+
+        self.catalog = {
+            ("tv", 200): SearchResult(
+                media_type="tv",
+                tmdb_id=200,
+                title="Example Show",
+                original_title="Example Show",
+                year="2020",
+                overview="",
+                poster_path=None,
+            ),
+            ("tv", 201): SearchResult(
+                media_type="tv",
+                tmdb_id=201,
+                title="Example Anime",
+                original_title="Example Anime",
+                year="2020",
+                overview="",
+                poster_path=None,
+            ),
+        }
+
+        self.imdb = {
+            "tt1000001": [self.catalog[("tv", 200)]],
+            "tt1000002": [self.catalog[("tv", 201)]],
+        }
+
+        self.tvdb = {
+            300: [self.catalog[("tv", 200)]],
+            301: [self.catalog[("tv", 201)]],
+        }
 
     async def lookup_result(
         self,
@@ -73,23 +106,23 @@ class CountingTmdb:
         tmdb_id,
     ):
         self.lookup_calls += 1
-
-        return SearchResult(
-            media_type="tv",
-            tmdb_id=200,
-            title="Example Show",
-            original_title="Example Show",
-            year="2020",
-            overview="",
-            poster_path=None,
-        )
+        return self.catalog[(media_type, tmdb_id)]
 
     async def find_by_imdb(
         self,
         imdb_id,
         limit=8,
     ):
-        return []
+        self.imdb_calls += 1
+        return self.imdb.get(imdb_id, [])[:limit]
+
+    async def find_by_tvdb(
+        self,
+        tvdb_id,
+        limit=8,
+    ):
+        self.tvdb_calls += 1
+        return self.tvdb.get(tvdb_id, [])[:limit]
 
     async def search_movie(
         self,
@@ -155,6 +188,9 @@ class SimklJsonPipelineTests(
             tmdb.lookup_calls,
             1,
         )
+
+        self.assertEqual(tmdb.imdb_calls, 1)
+        self.assertEqual(tmdb.tvdb_calls, 1)
 
         preview = build_database_preview(
             resolution,
@@ -385,6 +421,125 @@ class SimklJsonPipelineTests(
         self.assertEqual(preview.state_add_count, 1)
         self.assertEqual(preview.rating_add_count, 1)
         self.assertEqual(preview.episode_add_count, 0)
+
+
+
+    async def assert_secondary_identity_blocked(
+        self,
+        tmdb,
+        expected_reason,
+    ):
+        from imports.selective import (
+            build_selective_import_preview,
+        )
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "watchlists.json"
+
+            path.write_text(
+                json.dumps(SIMKL_SERIES),
+                encoding="utf-8",
+            )
+
+            plan = analyze_import(str(path))
+
+        self.assertEqual(plan.raw_record_count, 3)
+
+        resolution = await resolve_import_plan(
+            plan,
+            tmdb,
+        )
+
+        self.assertEqual(resolution.resolved_count, 0)
+        self.assertEqual(resolution.review_count, 3)
+
+        for item in resolution.items:
+            self.assertIsNone(item.resolved)
+            self.assertIn(expected_reason, item.reason)
+
+        snapshot = ExistingUserSnapshot(
+            user_id=1,
+            states={},
+            ratings={},
+            episodes={},
+            media=frozenset(),
+        )
+
+        selective = build_selective_import_preview(
+            resolution,
+            snapshot,
+        )
+
+        preview = selective.full
+
+        self.assertEqual(preview.review_count, 3)
+        self.assertEqual(preview.media_add_count, 0)
+        self.assertEqual(preview.state_add_count, 0)
+        self.assertEqual(preview.state_update_count, 0)
+        self.assertEqual(preview.episode_add_count, 0)
+        self.assertEqual(preview.rating_add_count, 0)
+
+        if selective.eligible is not None:
+            eligible = selective.eligible
+
+            self.assertEqual(eligible.media_add_count, 0)
+            self.assertEqual(eligible.state_add_count, 0)
+            self.assertEqual(eligible.state_update_count, 0)
+            self.assertEqual(eligible.episode_add_count, 0)
+            self.assertEqual(eligible.rating_add_count, 0)
+
+        self.assertEqual(tmdb.lookup_calls, 1)
+        self.assertEqual(tmdb.imdb_calls, 1)
+
+    async def test_missing_imdb_blocks_complete_series(self):
+        tmdb = CountingTmdb()
+        tmdb.imdb.clear()
+
+        await self.assert_secondary_identity_blocked(
+            tmdb,
+            "IMDb ID",
+        )
+
+        self.assertEqual(tmdb.tvdb_calls, 0)
+
+    async def test_conflicting_imdb_blocks_complete_series(self):
+        tmdb = CountingTmdb()
+
+        tmdb.imdb["tt1000001"] = [
+            tmdb.catalog[("tv", 201)]
+        ]
+
+        await self.assert_secondary_identity_blocked(
+            tmdb,
+            "IMDb ID",
+        )
+
+        self.assertEqual(tmdb.tvdb_calls, 0)
+
+    async def test_missing_tvdb_blocks_complete_series(self):
+        tmdb = CountingTmdb()
+        tmdb.tvdb.clear()
+
+        await self.assert_secondary_identity_blocked(
+            tmdb,
+            "TVDB ID",
+        )
+
+        self.assertEqual(tmdb.tvdb_calls, 1)
+
+    async def test_conflicting_tvdb_blocks_complete_series(self):
+        tmdb = CountingTmdb()
+
+        tmdb.tvdb[300] = [
+            tmdb.catalog[("tv", 201)]
+        ]
+
+        await self.assert_secondary_identity_blocked(
+            tmdb,
+            "TVDB ID",
+        )
+
+        self.assertEqual(tmdb.tvdb_calls, 1)
 
 
 if __name__ == "__main__":

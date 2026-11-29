@@ -426,6 +426,39 @@ class Database:
 
         return await self._write(operation)
 
+    async def set_watchlist(
+        self,
+        chat_id: int,
+        details: MediaDetails,
+        user_id: int,
+        user_name: str,
+        enabled: bool,
+    ) -> bool:
+        """Set explicit membership without changing viewing progress."""
+        def operation(connection: sqlite3.Connection) -> bool:
+            self._upsert_media(connection, details)
+            self._ensure_user_state(
+                connection, chat_id, details, user_id, user_name
+            )
+            connection.execute(
+                """
+                UPDATE user_media_state
+                SET watchlist = ?, user_name = ?, last_chat_id = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE user_id = ?
+                  AND media_type = ? AND tmdb_id = ?
+                  AND watchlist != ?
+                """,
+                (
+                    int(enabled), user_name, chat_id,
+                    user_id, details.media_type, details.tmdb_id,
+                    int(enabled),
+                ),
+            )
+            return enabled
+
+        return await self._write(operation)
+
     async def toggle_movie_watched(
         self,
         chat_id: int,
@@ -491,13 +524,12 @@ class Database:
                 """
                 UPDATE user_media_state
                 SET viewing_status = ?,
-                    watchlist = CASE WHEN ? != 'none' THEN 0 ELSE watchlist END,
                     user_name = ?, last_chat_id = ?,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE user_id = ?
                   AND media_type = 'tv' AND tmdb_id = ?
                 """,
-                (status, status, user_name, chat_id, user_id, details.tmdb_id),
+                (status, user_name, chat_id, user_id, details.tmdb_id),
             )
 
         await self._write(operation)
@@ -680,25 +712,19 @@ class Database:
                 """
                 UPDATE user_media_state
                 SET viewing_status = ?,
-                    watchlist = CASE WHEN ? != 'none' THEN 0 ELSE watchlist END,
                     user_name = ?,
                     last_chat_id = ?,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE user_id = ?
                   AND media_type = 'tv' AND tmdb_id = ?
-                  AND (
-                      viewing_status != ?
-                      OR (? != 'none' AND watchlist != 0)
-                  )
+                  AND viewing_status != ?
                 """,
                 (
-                    status,
                     status,
                     user_name,
                     chat_id,
                     user_id,
                     details.tmdb_id,
-                    status,
                     status,
                 ),
             )

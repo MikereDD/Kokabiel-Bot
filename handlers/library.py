@@ -16,7 +16,9 @@ from handlers.common import (
     allowed,
     database,
     edit_personal_text,
-    reply_personal_text,
+    send_private_menu_text,
+    personal_chat_id,
+    forget_personal_menu,
     tmdb,
     user_identity,
 )
@@ -405,7 +407,7 @@ async def _load(update, context, view):
     user_id, _ = user_identity(update)
 
     result = await database(context).personal_library_page(
-        update.effective_chat.id,
+        personal_chat_id(update, context),
         user_id,
         collection=view.collection,
         category=view.category,
@@ -651,7 +653,7 @@ async def open_library(
             days=schedule_days,
         )
 
-    message = await reply_personal_text(
+    message = await send_private_menu_text(
         update,
         context,
         text,
@@ -665,7 +667,11 @@ async def open_library(
         _save_menu(
             context,
             token,
-            replace(menu, message_key=message_key),
+            replace(
+                menu,
+                chat_id=message.chat.id,
+                message_key=message_key,
+            ),
         )
 
 
@@ -1059,7 +1065,9 @@ async def library_callback(update, context):
         )
         return
 
-    if not await allowed(update, context):
+    if not await allowed(
+        update, context, personal_menu=True
+    ):
         return
 
     if sessions.get(token) is not menu:
@@ -1393,6 +1401,8 @@ async def library_callback(update, context):
         return
 
     if action == "close":
+        sessions.pop(token, None)
+        forget_personal_menu(update, context)
         await query.answer()
 
         await edit_personal_text(
@@ -1404,7 +1414,6 @@ async def library_callback(update, context):
             reply_markup=None,
         )
 
-        sessions.pop(token, None)
         return
 
     if action == "detail":

@@ -92,7 +92,7 @@ class LibraryNavigationTests(unittest.IsolatedAsyncioTestCase):
                 library, "database", return_value=self.db,
             ),
             patch.object(
-                library, "reply_personal_text",
+                library, "send_private_menu_text",
                 new=self.reply,
             ),
             patch.object(
@@ -460,10 +460,24 @@ class LibraryNavigationTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_callback_delivery(self):
         from handlers.common import send_personal_callback_text
 
-        self.update.callback_query = SimpleNamespace()
+        self.update.effective_user.id = 100
+
+        self.update.callback_query = SimpleNamespace(
+            message=self.message,
+        )
+
+        self.context.application = SimpleNamespace(
+            bot_data={
+                "settings": SimpleNamespace(
+                    owner_user_ids={100},
+                ),
+            },
+        )
 
         self.context.bot = SimpleNamespace(
-            send_message=AsyncMock(),
+            send_message=AsyncMock(
+                return_value=self.message,
+            ),
         )
 
         await send_personal_callback_text(
@@ -996,7 +1010,31 @@ class LibraryNavigationTests(unittest.IsolatedAsyncioTestCase):
         resolver.assert_not_awaited()
         self.edit.assert_not_awaited()
 
+    def prepare_authorized_private_identity(self):
+        """Provide a legitimate synthetic owner-private context."""
+        self.message.chat.id = self.update.effective_user.id
+        self.update.effective_user.is_bot = False
+        self.message.chat.title = None
+        self.message.chat.username = None
+
+        self.context.application = SimpleNamespace(
+            bot_data={
+                "settings": SimpleNamespace(
+                    owner_user_ids={
+                        self.update.effective_user.id
+                    },
+                    allowed_chat_ids=set(),
+                ),
+                "database": SimpleNamespace(
+                    record_chat=AsyncMock(),
+                    record_user_chat=AsyncMock(),
+                ),
+            },
+        )
+
     async def test_real_library_watchlist_and_watched_handlers(self):
+        self.prepare_authorized_private_identity()
+
         from tmdb import TmdbClient
 
         details = TmdbClient(
@@ -1032,14 +1070,16 @@ class LibraryNavigationTests(unittest.IsolatedAsyncioTestCase):
             await self.click(token, "media", "watched")
 
         db.toggle_watchlist.assert_awaited_once_with(
-            100, details, 1, "Test & Member",
+            1, details, 1, "Test & Member",
         )
 
         db.toggle_movie_watched.assert_awaited_once_with(
-            100, details, 1, "Test & Member",
+            1, details, 1, "Test & Member",
         )
 
     async def test_real_library_rating_and_progress_handlers(self):
+        self.prepare_authorized_private_identity()
+
         from tmdb import TmdbClient
 
         details = TmdbClient(
@@ -1056,6 +1096,7 @@ class LibraryNavigationTests(unittest.IsolatedAsyncioTestCase):
         state = SimpleNamespace(
             viewing_status="watching",
             watched_episodes=1,
+            watchlist=True,
         )
 
         with (
@@ -1094,6 +1135,8 @@ class LibraryNavigationTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def prepare_real_toggle_database(self):
+        self.prepare_authorized_private_identity()
+
         import sqlite3
         import tempfile
 

@@ -129,7 +129,13 @@ def rating_keyboard(details: MediaDetails, owner_id: int) -> InlineKeyboardMarku
     return InlineKeyboardMarkup(rows)
 
 
-def progress_menu_keyboard(details: MediaDetails, owner_id: int) -> InlineKeyboardMarkup:
+def progress_menu_keyboard(
+    details: MediaDetails,
+    owner_id: int,
+    *,
+    watchlisted: bool = False,
+    watchlist_token: str = "",
+) -> InlineKeyboardMarkup:
     tmdb_id = details.tmdb_id
     all_label = (
         "✅ Mark all released watched"
@@ -148,6 +154,17 @@ def progress_menu_keyboard(details: MediaDetails, owner_id: int) -> InlineKeyboa
                 InlineKeyboardButton(
                     all_label,
                     callback_data=f"prog|all|{tmdb_id}|{owner_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "➖ Remove from My Watchlist"
+                    if watchlisted
+                    else "➕ Add to My Watchlist",
+                    callback_data=(
+                        f"prog|watchlist|{tmdb_id}|{owner_id}|"
+                        f"{0 if watchlisted else 1}|{watchlist_token}"
+                    ),
                 )
             ],
             [

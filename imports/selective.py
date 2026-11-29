@@ -73,6 +73,13 @@ def _dependency_keys(
 ) -> set[IdentityKey]:
     record = item.plan_item.proposed
 
+    if (
+        record.episode_mapping_unverified
+        and record.source != "simkl"
+        and record.media_type in {"episode", "season"}
+    ):
+        return set()
+
     namespaces = set(
         _media_namespaces(record.media_type)
     )

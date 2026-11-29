@@ -223,6 +223,11 @@ def _parse_imdb_csv(
                 media_type=_imdb_media_type(
                     _value(row, "title type")
                 ),
+                episode_mapping_unverified=(
+                    _imdb_media_type(
+                        _value(row, "title type")
+                    ) == "episode"
+                ),
                 title=title,
                 year=_year(_value(row, "year")),
                 imdb_id=imdb_id,
@@ -961,6 +966,17 @@ def _trakt_record(
     return NormalizedImportRecord(
         source="trakt",
         media_type=media_type,
+        episode_mapping_unverified=(
+            media_type in {"episode", "season"}
+            and (
+                not isinstance(show, dict)
+                or not (
+                    (_positive_int(ids.get("tmdb")) or 0) > 0
+                    or _imdb_id(ids.get("imdb")) is not None
+                    or (_positive_int(ids.get("tvdb")) or 0) > 0
+                )
+            )
+        ),
         title=_clean(identity.get("title")),
         year=_year(identity.get("year")),
         tmdb_id=_positive_int(
